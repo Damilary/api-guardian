@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "2.1.0",
+  "providers": [
+    {
+      "id": "example-provider",
+      "displayName": "Example Provider",
+      "status": "bootstrap",
+      "accountBoundaryRequired": true,
+      "projectBoundaryRequired": true,
+      "accountGlobalBoundarySupported": false,
+      "sourceIds": [
+        "example-source"
+      ]
+    }
+  ]
+}

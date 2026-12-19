@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "2.1.0",
+  "sources": [
+    {
+      "id": "example-source",
+      "authority": "official-provider",
+      "url": "https://example.invalid/pricing",
+      "claimScope": "Fictional test-only source, not provider evidence",
+      "checkedAt": "2026-01-01T00:00:00.000Z",
+      "nextRefreshAt": "2030-01-01T00:00:00.000Z",
+      "confidence": "high"
+    }
+  ]
+}

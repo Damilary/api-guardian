@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "2.1.0",
+  "policyVersion": "offline-example-1",
+  "defaultDecision": "HARD_STOP",
+  "warningRatio": 0.8,
+  "maximumAttemptsPerLineage": 3,
+  "lockTimeoutMs": 2000,
+  "quotaWindows": {
+    "minute": 60,
+    "day": 86400
+  },
+  "approvalRequiredMutationClasses": [
+    "write",
+    "production",
+    "financial",
+    "billing",
+    "iam"
+  ],
+  "externallyPermittedDecisions": [],
+  "activeApprovalRefs": [],
+  "supportedEnvironments": [
+    "offline"
+  ]
+}

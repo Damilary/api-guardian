@@ -1,0 +1,14 @@
+# Threat model and limitations
+
+**Security boundary:** a trusted caller, configuration directory, local filesystem, and executor. API Guardian operates inside that boundary alongside provider quotas, IAM, and billing alerts. A caller that bypasses the adapter also bypasses Guardian.
+
+| Risk | Control and residual risk |
+| --- | --- |
+| Forged identity, request or approval | Construct metadata from authenticated context and the actual provider request. Bind and verify the digests independently before dispatch. Guardian matches aliases and digests; it does not prove identity, signatures, provider state, or who wrote the JSON configuration. |
+| Replay and concurrent admission | Local lock serializes ledger updates. A duplicate request ID cannot reissue an earlier external permit; a scoped approval can reserve once per ledger. This is not a transferable capability, cross-host replay prevention or an exactly-once delivery guarantee. Do not start an empty ledger to clear an uncertain reservation. |
+| Mispriced actions or stale evidence | External gates depend on operator-reviewed source metadata, limits, estimates and honest reconciliation. URLs and receipts are compared as metadata, not fetched or verified by the engine. Local reservations/quotas cover only participating operations. |
+| Malicious state/config writer or unsafe paths | Use a read-only policy directory and an exclusive state directory writable only by the service identity; administer filesystem ACLs outside the library. Keep the directories separate and out of untrusted or linked trees. The library is not a path sandbox; a privileged writer can rewrite, truncate or remove local history. The hash chain is unkeyed and is not proof against a malicious writer. |
+| Secrets in audit records | Supply only non-secret identifiers, estimates, digests and sanitized result codes; never send raw credentials, request/response bodies or personal data. Pattern-based rejection is a backstop, not redaction/DLP. Restrict access, retention and exports; the separate failure journal is not hash chained. |
+| Crashes, lock loss, growing ledger or untrusted traffic | Treat state/IO errors as denial. [Exact retry](architecture.md#recover-a-partially-recorded-result) can repair a missing reconciliation after a complete durable result in a current-version ledger. Torn writes, stale locks, and [older ledger versions](architecture.md#ledger-compatibility) require operator investigation. History is scanned locally; there is no automatic rotation, cross-host consistency or service-grade resource bound. Provider calls and ledger reconciliation are not atomic. |
+
+The included fixtures and examples use fictional offline data only. Author and review your own policy packs and identity configuration before enabling external decisions.

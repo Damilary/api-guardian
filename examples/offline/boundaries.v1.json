@@ -1,0 +1,23 @@
+{
+  "schemaVersion": "2.1.0",
+  "boundaries": [
+    {
+      "providerId": "example-provider",
+      "accountRef": "example-account",
+      "resourceScope": "project",
+      "projectRef": "example-project",
+      "projectNumberRef": "example-number",
+      "accountVerification": "owner-review-required",
+      "projectStatus": "observed-unverified",
+      "billingStatus": "unknown",
+      "boundaryMode": "governed",
+      "costOwner": "example-owner",
+      "ownershipClass": "unclassified",
+      "allowedEnvironments": [
+        "offline"
+      ],
+      "monthlyFinancialLimitMinor": null,
+      "currency": null
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "schemaVersion": "2.1.0",
+  "services": [
+    {
+      "id": "example-service",
+      "providerId": "example-provider",
+      "displayName": "Example Service",
+      "lifecycle": "bootstrap",
+      "pricingMode": "no-direct-charge",
+      "billingUnit": "request",
+      "currency": "USD",
+      "minorUnitsPerBillingUnit": 0,
+      "sourceIds": [
+        "example-source"
+      ],
+      "quota": {
+        "minute": 10,
+        "day": 50
+      },
+      "operations": [
+        {
+          "id": "items.read",
+          "mutationClass": "read"
+        }
+      ]
+    }
+  ]
+}

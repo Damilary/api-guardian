@@ -1,0 +1,3 @@
+# These fixtures are validated against exact bytes on every platform.
+examples/offline/*.json text eol=lf
+test/fixtures/*.jsonl text eol=lf

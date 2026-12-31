@@ -9,11 +9,23 @@ import {
   type GuardianLedgerEvent,
   type GuardianLedgerEventType,
 } from "./contracts/index.js";
+import { ledgerHistoryValidator } from "./ledger-history.js";
 
 export const GUARDIAN_LEDGER_FILE = "usage-ledger.jsonl";
 export const GUARDIAN_FAILURE_LEDGER_FILE = "guardian-failures.jsonl";
 const GENESIS_HASH = null;
-const READABLE_LEDGER_SCHEMA_VERSIONS = new Set<string>(["2.0.0", "2.1.0", GUARDIAN_LEDGER_SCHEMA_VERSION]);
+
+export class GuardianLedgerError extends Error {
+  constructor(readonly code: "GUARDIAN_LEDGER_INCOMPATIBLE_VERSION" | "GUARDIAN_LEDGER_CORRUPT"
+    | "GUARDIAN_LEDGER_LOCK_INIT_FAILED" | "GUARDIAN_LEDGER_LOCK_CLEANUP_FAILED") {
+    super(code);
+    this.name = "GuardianLedgerError";
+  }
+}
+
+function corrupt(): never {
+  throw new GuardianLedgerError("GUARDIAN_LEDGER_CORRUPT");
+}
 
 export interface LedgerTransaction {
   readonly events: readonly GuardianLedgerEvent[];
@@ -30,7 +42,7 @@ function canonicalize(value: unknown): unknown {
   if (value !== null && typeof value === "object") {
     return Object.fromEntries(
       Object.entries(value as Record<string, unknown>)
-        .sort(([left], [right]) => left.localeCompare(right))
+        .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
         .map(([key, nested]) => [key, canonicalize(nested)]),
     );
   }
@@ -45,65 +57,68 @@ function hashEvent(value: Omit<GuardianLedgerEvent, "eventHash">): string {
   return createHash("sha256").update(stableStringify(value), "utf8").digest("hex");
 }
 
-function isLedgerEvent(value: unknown): value is GuardianLedgerEvent {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const candidate = value as Record<string, unknown>;
-  return typeof candidate.schemaVersion === "string"
-    && READABLE_LEDGER_SCHEMA_VERSIONS.has(candidate.schemaVersion)
+function isLedgerEvent(candidate: Record<string, unknown>): candidate is Record<string, unknown> & GuardianLedgerEvent {
+  return Object.keys(candidate).length === 7 && candidate.schemaVersion === GUARDIAN_LEDGER_SCHEMA_VERSION
     && typeof candidate.eventId === "string"
-    && ["preflight", "execution_result", "reconciliation", "correction"].includes(String(candidate.eventType))
+    && typeof candidate.eventType === "string"
+    && ["preflight", "execution_result", "reconciliation", "correction"].includes(candidate.eventType)
     && typeof candidate.occurredAt === "string"
+    && Number.isFinite(Date.parse(candidate.occurredAt))
+    && new Date(candidate.occurredAt).toISOString() === candidate.occurredAt
     && (candidate.previousHash === null || typeof candidate.previousHash === "string")
     && typeof candidate.eventHash === "string"
     && Object.hasOwn(candidate, "payload");
 }
 
-async function readLedgerUnlocked(ledgerPath: string): Promise<{ events: GuardianLedgerEvent[]; needsSeparator: boolean }> {
+async function readLedgerUnlocked(ledgerPath: string) {
+  const validateHistory = ledgerHistoryValidator(corrupt);
   let raw: string;
   try {
     raw = await readFile(ledgerPath, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { events: [], needsSeparator: false };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { events: [] as GuardianLedgerEvent[], needsSeparator: false, validateHistory };
     throw error;
   }
-  const lines = raw.split(/\r?\n/u).filter((line) => line.trim().length > 0);
-  const events: GuardianLedgerEvent[] = [];
-  let previousHash: string | null = GENESIS_HASH;
-  for (const [index, line] of lines.entries()) {
+  const lines = raw.split(/\r?\n/u);
+  if (raw.endsWith("\n")) lines.pop();
+  const records = lines.map((line): Record<string, unknown> => {
     let parsed: unknown;
     try {
       parsed = JSON.parse(line) as unknown;
     } catch {
-      throw new Error(`GUARDIAN_LEDGER_CORRUPT: line ${index + 1} is not JSON`);
+      return corrupt();
     }
-    if (!isLedgerEvent(parsed)) {
-      throw new Error(`GUARDIAN_LEDGER_CORRUPT: line ${index + 1} has an invalid envelope`);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) corrupt();
+    const record = parsed as Record<string, unknown>;
+    if (!Object.hasOwn(record, "schemaVersion") || record.schemaVersion !== GUARDIAN_LEDGER_SCHEMA_VERSION) {
+      throw new GuardianLedgerError("GUARDIAN_LEDGER_INCOMPATIBLE_VERSION");
     }
-    if (parsed.previousHash !== previousHash) {
-      throw new Error(`GUARDIAN_LEDGER_CORRUPT: line ${index + 1} breaks the hash chain`);
+    return record;
+  });
+  const events: GuardianLedgerEvent[] = [];
+  let previousHash: string | null = GENESIS_HASH;
+  for (const parsed of records) {
+    if (!isLedgerEvent(parsed) || parsed.previousHash !== previousHash) corrupt();
+    try {
+      const { eventHash, ...unsigned } = parsed;
+      if (eventHash !== hashEvent(unsigned)) corrupt();
+      assertNoGuardianSecretMaterial(parsed);
+    } catch {
+      corrupt();
     }
-    const { eventHash, ...unsigned } = parsed;
-    if (eventHash !== hashEvent(unsigned)) {
-      throw new Error(`GUARDIAN_LEDGER_CORRUPT: line ${index + 1} has an invalid hash`);
-    }
-    assertNoGuardianSecretMaterial(parsed);
+    validateHistory(parsed);
     events.push(parsed);
     previousHash = parsed.eventHash;
   }
-  return { events, needsSeparator: raw.length > 0 && !raw.endsWith("\n") };
+  return { events, needsSeparator: !raw.endsWith("\n"), validateHistory };
 }
 
 async function acquireLock(lockPath: string, timeoutMs: number): Promise<() => Promise<void>> {
   const started = Date.now();
   while (true) {
+    let handle: Awaited<ReturnType<typeof open>>;
     try {
-      const handle = await open(lockPath, "wx", 0o600);
-      await handle.writeFile(`${process.pid}\n${new Date().toISOString()}\n`, "utf8");
-      await handle.sync();
-      return async () => {
-        await handle.close();
-        await rm(lockPath, { force: true });
-      };
+      handle = await open(lockPath, "wx", 0o600);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       let contention = code === "EEXIST";
@@ -123,6 +138,26 @@ async function acquireLock(lockPath: string, timeoutMs: number): Promise<() => P
         throw new Error("GUARDIAN_LEDGER_LOCK_TIMEOUT");
       }
       await new Promise<void>((resolve) => setTimeout(resolve, 15));
+      continue;
+    }
+
+    // Only the successful exclusive creator owns this path. An initialization
+    // failure is not contention, even when its errno matches an open failure.
+    const release = async () => {
+      try {
+        await handle.close();
+        await rm(lockPath, { force: true });
+      } catch {
+        throw new GuardianLedgerError("GUARDIAN_LEDGER_LOCK_CLEANUP_FAILED");
+      }
+    };
+    try {
+      await handle.writeFile(`${process.pid}\n${new Date().toISOString()}\n`, "utf8");
+      await handle.sync();
+      return release;
+    } catch {
+      await release();
+      throw new GuardianLedgerError("GUARDIAN_LEDGER_LOCK_INIT_FAILED");
     }
   }
 }
@@ -130,10 +165,11 @@ async function acquireLock(lockPath: string, timeoutMs: number): Promise<() => P
 async function appendEventUnlocked<TPayload>(
   ledgerPath: string,
   events: GuardianLedgerEvent[],
-  needsSeparator: boolean,
   eventType: GuardianLedgerEventType,
   occurredAt: string,
   payload: TPayload,
+  needsSeparator: boolean,
+  validateHistory: (event: GuardianLedgerEvent) => void,
   eventId = `gev-${randomUUID()}`,
 ): Promise<GuardianLedgerEvent<TPayload>> {
   assertNoGuardianSecretMaterial(payload);
@@ -146,6 +182,8 @@ async function appendEventUnlocked<TPayload>(
     payload,
   } as const;
   const event: GuardianLedgerEvent<TPayload> = { ...unsigned, eventHash: hashEvent(unsigned) };
+  if (!isLedgerEvent({ ...event })) corrupt();
+  validateHistory(event);
   const handle = await open(ledgerPath, "a", 0o600);
   try {
     await handle.writeFile(`${needsSeparator ? "\n" : ""}${JSON.stringify(event)}\n`, "utf8");
@@ -166,21 +204,12 @@ export async function withLedgerTransaction<T>(
   const ledgerPath = path.join(stateDir, GUARDIAN_LEDGER_FILE);
   const release = await acquireLock(`${ledgerPath}.lock`, timeoutMs);
   try {
-    const ledger = await readLedgerUnlocked(ledgerPath);
-    const { events } = ledger;
-    let { needsSeparator } = ledger;
-    // Legacy rows are available for read-only inspection, never for accounting
-    // or result retries under the new semantics. Do not create a mixed history.
-    if (events.some((event) => event.schemaVersion !== GUARDIAN_LEDGER_SCHEMA_VERSION)) {
-      throw new Error("GUARDIAN_LEDGER_MIGRATION_REQUIRED");
-    }
+    const { events, needsSeparator, validateHistory } = await readLedgerUnlocked(ledgerPath);
+    const previousLength = events.length;
     return await callback({
       events,
-      append: async <TPayload>(eventType: GuardianLedgerEventType, occurredAt: string, payload: TPayload, eventId?: string) => {
-        const event = await appendEventUnlocked(ledgerPath, events, needsSeparator, eventType, occurredAt, payload, eventId);
-        needsSeparator = false;
-        return event;
-      },
+      append: async <TPayload>(eventType: GuardianLedgerEventType, occurredAt: string, payload: TPayload, eventId?: string) =>
+        appendEventUnlocked(ledgerPath, events, eventType, occurredAt, payload, needsSeparator && events.length === previousLength, validateHistory, eventId),
     });
   } finally {
     await release();
@@ -188,7 +217,7 @@ export async function withLedgerTransaction<T>(
 }
 
 export async function readGuardianLedger(stateDir: string): Promise<readonly GuardianLedgerEvent[]> {
-  return (await readLedgerUnlocked(path.join(stateDir, GUARDIAN_LEDGER_FILE))).events;
+  return withLedgerTransaction(stateDir, 5000, async ({ events }) => events);
 }
 
 export async function appendGuardianFailureAudit(

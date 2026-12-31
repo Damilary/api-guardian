@@ -7,6 +7,7 @@ import {
   validateGuardianExecutionResult,
   validateGuardianPreflightRequest,
   type GuardianDecision,
+  type GuardianExactDecimal,
   type GuardianExecutionResult,
   type GuardianFinancialSnapshot,
   type GuardianLedgerEvent,
@@ -15,6 +16,7 @@ import {
   type GuardianQuotaSnapshot,
   type GuardianSourceFreshnessSummary,
 } from "./contracts/index.js";
+import { DECIMAL_SCALE, MAX_SAFE_MINOR, estimateWholeMinor, parseScaledDecimal } from "./exact-decimal.js";
 import { appendGuardianFailureAudit, stableStringify, withLedgerTransaction } from "./ledger.js";
 import type {
   GuardianBoundary,
@@ -23,7 +25,7 @@ import type {
   GuardianService,
   GuardianSource,
 } from "./registry.js";
-import { assertValidRegistryBundle, evaluateGuardianSourceFreshness } from "./registry.js";
+import { evaluateGuardianSourceFreshness, GuardianRegistryError, validateRegistryBundle } from "./registry.js";
 
 export interface GuardianEngineOptions {
   readonly registries: GuardianRegistryBundle;
@@ -43,8 +45,8 @@ export interface GuardianExecutionLedgerPayload {
 export interface GuardianReconciliationLedgerPayload {
   readonly requestId: string;
   readonly status: GuardianExecutionResult["status"];
-  readonly reservedUnitsReleased: number;
-  readonly consumedUnits: number;
+  readonly reservedUnitsReleased: GuardianExactDecimal;
+  readonly consumedUnits: GuardianExactDecimal;
   readonly reservedCostMinorReleased: number | null;
   readonly consumedCostMinor: number | null;
 }
@@ -56,7 +58,17 @@ interface UsageState {
   readonly dayReserved: number;
   readonly monthConsumedMinor: number;
   readonly monthReservedMinor: number;
-  readonly financialHistoryInvalid: boolean;
+  readonly financialCurrencyMismatch: boolean;
+  readonly financialExposureUncertain: boolean;
+}
+
+/** A component of the financial snapshot would not fit the whole-minor-unit contract. */
+export class GuardianFinancialRangeError extends Error {
+  readonly code = "FINANCIAL_EXPOSURE_OUT_OF_RANGE";
+  constructor() {
+    super("FINANCIAL_EXPOSURE_OUT_OF_RANGE");
+    this.name = "GuardianFinancialRangeError";
+  }
 }
 
 function isPreflightPayload(payload: unknown): payload is GuardianPreflightLedgerPayload {
@@ -70,6 +82,7 @@ function isExecutionPayload(payload: unknown): payload is GuardianExecutionLedge
   return isGuardianExecutionResult((payload as Record<string, unknown>).result);
 }
 
+
 function startOfMinute(date: Date): number {
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), date.getUTCHours(), date.getUTCMinutes());
 }
@@ -82,51 +95,49 @@ function startOfMonth(date: Date): number {
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
 }
 
-function validResultCurrency(result: GuardianExecutionResult, permit: GuardianPreflightResponse): boolean {
-  if (result.currency === null) return result.actualCostMinor === null;
-  return /^[A-Z]{3}$/.test(result.currency) && result.currency === permit.currency;
+function reconciliationRequestId(event: GuardianLedgerEvent): unknown {
+  return event.eventType === "reconciliation" && event.payload !== null
+    && typeof event.payload === "object" && !Array.isArray(event.payload)
+    ? (event.payload as Record<string, unknown>).requestId : null;
 }
 
-// Both inputs have already been validated as finite, nonnegative numbers.
-// Use their shortest round-trippable decimals, not a rounded binary product.
-function decimalParts(value: number): readonly [coefficient: bigint, exponent: number] {
-  const [mantissa = "", power = "0"] = value.toString().split("e");
-  const fractionLength = mantissa.split(".")[1]?.length ?? 0;
-  return [BigInt(mantissa.replace(".", "")), Number(power) - fractionLength];
-}
-
-function estimateCostMinor(units: number, price: number): number | null {
-  const [unitCoefficient, unitExponent] = decimalParts(units);
-  const [priceCoefficient, priceExponent] = decimalParts(price);
-  const coefficient = unitCoefficient * priceCoefficient;
-  const exponent = unitExponent + priceExponent;
-  const denominator = 10n ** BigInt(Math.max(0, -exponent));
-  const numerator = coefficient * 10n ** BigInt(Math.max(0, exponent));
-  const estimate = (numerator + denominator - 1n) / denominator;
-  return estimate <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(estimate) : null;
+function settlementIssue(permit: GuardianPreflightLedgerPayload, result: GuardianExecutionResult): string | null {
+  if ((result.currency !== null || result.actualCostMinor !== null) && result.currency !== permit.response.currency) {
+    return "GUARDIAN_RESULT_CURRENCY_MISMATCH";
+  }
+  if (result.actualCostMinor === null && isGuardianPreflightRequest(permit.request)) {
+    const actual = parseScaledDecimal(result.actualUnits);
+    const estimated = parseScaledDecimal(permit.request.estimatedUnits);
+    if (actual === null || estimated === null || actual > estimated) return "GUARDIAN_RESULT_AMOUNT_MISMATCH";
+  }
+  return null;
 }
 
 function collectUsage(
   events: readonly GuardianLedgerEvent[],
   request: GuardianPreflightRequest,
   now: Date,
-  currency: string | null,
+  budgetCurrency: string | null,
 ): UsageState {
   let minuteUsed = 0;
   let minuteReserved = 0;
   let dayUsed = 0;
   let dayReserved = 0;
-  let monthConsumedMinor = 0;
-  let monthReservedMinor = 0;
-  let financialHistoryInvalid = false;
+  let consumed = 0n;
+  let reserved = 0n;
+  let financialCurrencyMismatch = false;
+  let financialExposureUncertain = false;
   const minuteFloor = startOfMinute(now);
   const dayFloor = startOfDay(now);
   const monthFloor = startOfMonth(now);
   const results = new Map<string, GuardianExecutionResult>();
+  const reconciliations = new Map<string, number>();
   for (const event of events) {
     if (event.eventType === "execution_result" && isExecutionPayload(event.payload)) {
       results.set(event.payload.result.requestId, event.payload.result);
     }
+    const id = reconciliationRequestId(event);
+    if (typeof id === "string") reconciliations.set(id, Date.parse(event.occurredAt));
   }
 
   for (const event of events) {
@@ -138,35 +149,51 @@ function collectUsage(
       || priorRequest.accountRef !== request.accountRef
       || priorRequest.resourceScope !== request.resourceScope
       || priorRequest.projectRef !== request.projectRef
+      || !priorRequest.externalNetwork
       || response.externalAccessPermitted !== true
     ) continue;
     const occurred = Date.parse(event.occurredAt);
     const result = results.get(priorRequest.requestId);
-    if (priorRequest.service === request.service) {
-      if (occurred >= minuteFloor) {
-        if (result) minuteUsed += 1;
-        else minuteReserved += 1;
-      }
-      if (occurred >= dayFloor) {
-        if (result) dayUsed += 1;
-        else dayReserved += 1;
-      }
+    const reconciliationTime = reconciliations.get(priorRequest.requestId);
+    const pending = result === undefined || reconciliationTime === undefined;
+    const sameService = priorRequest.service === request.service;
+    if (sameService && occurred >= minuteFloor) {
+      if (pending) minuteReserved += 1;
+      else minuteUsed += 1;
     }
-    // Old unresolved permits are still exposure. Settled spend belongs to the
-    // UTC month of the reported occurrence, not the month of the reservation.
-    if (result && Date.parse(result.occurredAt) < monthFloor && Date.parse(result.occurredAt) >= occurred) continue;
-    const amount = result?.actualCostMinor ?? response.estimatedCostMinor;
-    if (amount === null || !Number.isSafeInteger(amount) || amount < 0
-        || (result && (!validResultCurrency(result, response) || Date.parse(result.occurredAt) < occurred))
-        || (amount > 0 && response.currency !== currency)) {
-      financialHistoryInvalid = true;
+    if (sameService && occurred >= dayFloor) {
+      if (pending) dayReserved += 1;
+      else dayUsed += 1;
+    }
+    const estimate = response.estimatedCostMinor;
+    if (!Number.isFinite(occurred) || (reconciliationTime !== undefined && (!Number.isFinite(reconciliationTime) || !result))
+        || estimate === null || !Number.isSafeInteger(estimate) || estimate < 0
+        || (result && settlementIssue(event.payload, result))) {
+      financialExposureUncertain = true;
       continue;
     }
-    if (result) monthConsumedMinor += amount;
-    else monthReservedMinor += amount;
+    const actual = result?.actualCostMinor ?? null;
+    const held = pending || actual === null;
+    // For an interrupted settlement keep at least the original reservation, or
+    // the already observed actual charge if that is larger. Unknown stays held.
+    const exposure = held ? Math.max(estimate, actual ?? 0) : actual;
+    if (exposure === 0) continue;
+    if (!held && Math.max(occurred, Date.parse(result.occurredAt), reconciliationTime) < monthFloor) continue;
+    if (response.currency !== budgetCurrency) {
+      financialCurrencyMismatch = true;
+      continue;
+    }
+    if (held) reserved += BigInt(exposure);
+    else consumed += BigInt(exposure);
   }
-  if (!Number.isSafeInteger(monthConsumedMinor + monthReservedMinor)) financialHistoryInvalid = true;
-  return { minuteUsed, minuteReserved, dayUsed, dayReserved, monthConsumedMinor, monthReservedMinor, financialHistoryInvalid };
+  if (consumed > MAX_SAFE_MINOR || reserved > MAX_SAFE_MINOR) throw new GuardianFinancialRangeError();
+  return {
+    minuteUsed, minuteReserved, dayUsed, dayReserved,
+    monthConsumedMinor: Number(consumed),
+    monthReservedMinor: Number(reserved),
+    financialCurrencyMismatch,
+    financialExposureUncertain,
+  };
 }
 
 function buildSnapshots(
@@ -257,8 +284,14 @@ export class GuardianEngine {
   readonly #now: () => Date;
 
   constructor(options: GuardianEngineOptions) {
-    const registries = structuredClone(options.registries);
-    assertValidRegistryBundle(registries);
+    let registries: GuardianRegistryBundle;
+    try {
+      registries = structuredClone(options.registries);
+    } catch {
+      throw new GuardianRegistryError(["registry bundle could not be copied as data"]);
+    }
+    const issues = validateRegistryBundle(registries);
+    if (issues.length) throw new GuardianRegistryError(issues);
     this.#registries = registries;
     this.#stateDir = options.stateDir;
     this.#now = options.now ?? (() => new Date());
@@ -325,7 +358,8 @@ export class GuardianEngine {
           dayReserved: 0,
           monthConsumedMinor: 0,
           monthReservedMinor: 0,
-          financialHistoryInvalid: false,
+          financialCurrencyMismatch: false,
+          financialExposureUncertain: false,
         }, null, [], [], { state: "missing", sources: [] });
         await transaction.append("correction", evaluatedAt, { requestId: rawRequest.requestId, response: conflictResponse }, eventId);
         return conflictResponse;
@@ -357,6 +391,7 @@ export class GuardianEngine {
     const approvals: string[] = [];
     const throttles: string[] = [];
     const warnings: string[] = [];
+    const units = parseScaledDecimal(request.estimatedUnits);
     let scopedAuthorizationValid = false;
 
     if (request.resourceScope === "account-global" && request.mutationClass !== "read") {
@@ -379,7 +414,7 @@ export class GuardianEngine {
             && isGuardianPreflightRequest(event.payload.request) && event.payload.response.externalAccessPermitted
             && event.payload.request.approvalRef === approval.approvalRef)) scopedErrors.push("SCOPED_APPROVAL_ALREADY_RESERVED");
       }
-      if (request.estimatedUnits !== 1 || request.unitType !== "request") scopedErrors.push("SCOPED_APPROVAL_REQUIRES_ONE_REQUEST");
+      if (units !== DECIMAL_SCALE || request.unitType !== "request") scopedErrors.push("SCOPED_APPROVAL_REQUIRES_ONE_REQUEST");
       scopedAuthorizationValid = scopedErrors.length === 0;
       hardStops.push(...scopedErrors);
     }
@@ -391,6 +426,7 @@ export class GuardianEngine {
     const highestAttempt = Math.max(0, ...priorLineage.map((prior) => prior.attempt));
     if (request.attempt > this.#registries.policy.maximumAttemptsPerLineage) hardStops.push("LINEAGE_ATTEMPT_LIMIT_EXCEEDED");
     if (request.attempt !== highestAttempt + 1) hardStops.push("LINEAGE_ATTEMPT_OUT_OF_SEQUENCE");
+
 
     if (!provider || provider.status === "disabled") hardStops.push("PROVIDER_UNKNOWN_OR_DISABLED");
     if (!service) hardStops.push("SERVICE_UNKNOWN");
@@ -452,9 +488,12 @@ export class GuardianEngine {
       if (service.pricingMode === "source-required" || service.minorUnitsPerBillingUnit === null) {
         hardStops.push("PRICE_UNRESOLVED");
       } else {
-        const estimate = estimateCostMinor(request.estimatedUnits, service.minorUnitsPerBillingUnit);
-        if (estimate === null) hardStops.push("PRICE_ESTIMATE_OUT_OF_RANGE");
-        else requestedCostMinor = estimate;
+        const rate = parseScaledDecimal(service.minorUnitsPerBillingUnit);
+        requestedCostMinor = units === null || rate === null ? null : estimateWholeMinor(units, rate);
+        if (requestedCostMinor === null) hardStops.push("PRICE_ESTIMATE_OUT_OF_RANGE");
+        if (request.externalNetwork && rate !== null && rate > 0n && units === 0n) {
+          hardStops.push("METERED_ESTIMATE_REQUIRED");
+        }
       }
     }
 
@@ -467,15 +506,20 @@ export class GuardianEngine {
       if (service.quota.day > 0 && dayProjected / service.quota.day >= this.#registries.policy.warningRatio) warnings.push("DAILY_QUOTA_WARNING");
     }
 
+    const projected = BigInt(usage.monthConsumedMinor) + BigInt(usage.monthReservedMinor) + BigInt(requestedCostMinor ?? 0);
+    if (projected > MAX_SAFE_MINOR) hardStops.push("FINANCIAL_EXPOSURE_OUT_OF_RANGE");
     if (request.externalNetwork && boundary && service) {
-      if (usage.financialHistoryInvalid) hardStops.push("FINANCIAL_HISTORY_INCONSISTENT");
-      if (boundary.currency !== null && boundary.currency !== service.currency) hardStops.push("FINANCIAL_CURRENCY_MISMATCH");
-      if (requestedCostMinor !== null && boundary.monthlyFinancialLimitMinor === null) {
-        if (requestedCostMinor > 0 || usage.monthConsumedMinor + usage.monthReservedMinor > 0) hardStops.push("FINANCIAL_LIMIT_MISSING");
-      } else if (requestedCostMinor !== null && boundary.monthlyFinancialLimitMinor !== null) {
-        const projected = usage.monthConsumedMinor + usage.monthReservedMinor + requestedCostMinor;
-        if (projected > boundary.monthlyFinancialLimitMinor) hardStops.push("FINANCIAL_LIMIT_EXCEEDED");
-        else if (boundary.monthlyFinancialLimitMinor > 0 && projected / boundary.monthlyFinancialLimitMinor >= this.#registries.policy.warningRatio) warnings.push("FINANCIAL_LIMIT_WARNING");
+      if (usage.financialExposureUncertain) hardStops.push("FINANCIAL_EXPOSURE_UNCERTAIN");
+      if (usage.financialCurrencyMismatch || (boundary.currency !== null && boundary.currency !== service.currency)) {
+        hardStops.push("FINANCIAL_CURRENCY_MISMATCH");
+      }
+
+      const limit = boundary.monthlyFinancialLimitMinor;
+      if ((limit === null || boundary.currency === null) && projected > 0n) {
+        hardStops.push("FINANCIAL_LIMIT_MISSING");
+      } else if (limit !== null) {
+        if (projected > BigInt(limit)) hardStops.push("FINANCIAL_LIMIT_EXCEEDED");
+        else if (limit > 0 && Number(projected) / limit >= this.#registries.policy.warningRatio) warnings.push("FINANCIAL_LIMIT_WARNING");
       }
     }
 
@@ -543,17 +587,17 @@ export class GuardianEngine {
   }
 
   async recordExecutionResult(rawResult: unknown): Promise<{ readonly resultEventId: string; readonly reconciliationEventId: string }> {
-    const issues = validateGuardianExecutionResult(rawResult);
-    if (issues.length > 0 || !isGuardianExecutionResult(rawResult)) {
-      await appendGuardianFailureAudit(this.#stateDir, {
-        occurredAt: this.#now().toISOString(),
-        code: "EXECUTION_RESULT_CONTRACT_INVALID",
-        requestId: null,
-        detail: issues.map((issue) => `${issue.path}:${issue.message}`).join(";"),
-      });
-      throw new Error("GUARDIAN_EXECUTION_RESULT_INVALID");
-    }
     return withLedgerTransaction(this.#stateDir, this.#registries.policy.lockTimeoutMs, async (transaction) => {
+      const issues = validateGuardianExecutionResult(rawResult);
+      if (issues.length > 0 || !isGuardianExecutionResult(rawResult)) {
+        await appendGuardianFailureAudit(this.#stateDir, {
+          occurredAt: this.#now().toISOString(),
+          code: "EXECUTION_RESULT_CONTRACT_INVALID",
+          requestId: null,
+          detail: issues.map((issue) => `${issue.path}:${issue.message}`).join(";"),
+        });
+        throw new Error("GUARDIAN_EXECUTION_RESULT_INVALID");
+      }
       const preflight = transaction.events.find((event) =>
         event.eventType === "preflight"
         && isPreflightPayload(event.payload)
@@ -563,43 +607,29 @@ export class GuardianEngine {
       if (!preflight || !isPreflightPayload(preflight.payload) || !isGuardianPreflightRequest(preflight.payload.request)) {
         throw new Error("GUARDIAN_RESULT_WITHOUT_PREFLIGHT");
       }
-      if (!preflight.payload.response.externalAccessPermitted) throw new Error("GUARDIAN_RESULT_FOR_NON_PERMITTED_REQUEST");
+      if (preflight.payload.response.externalAccessPermitted !== true) throw new Error("GUARDIAN_RESULT_FOR_NON_PERMITTED_REQUEST");
       const existing = transaction.events.find((event) => event.eventType === "execution_result" && isExecutionPayload(event.payload) && event.payload.result.requestId === rawResult.requestId);
       if (existing) {
         if (!isExecutionPayload(existing.payload) || stableStringify(existing.payload.result) !== stableStringify(rawResult)) {
           throw new Error("GUARDIAN_EXECUTION_RESULT_CONFLICT");
         }
-        const reconciliation = transaction.events.find((event) =>
-          event.eventType === "reconciliation"
-          && event.payload !== null
-          && typeof event.payload === "object"
-          && !Array.isArray(event.payload)
-          && (event.payload as Record<string, unknown>).requestId === rawResult.requestId,
-        );
+        const reconciliation = transaction.events.find((event) => reconciliationRequestId(event) === rawResult.requestId);
         if (reconciliation) return { resultEventId: existing.eventId, reconciliationEventId: reconciliation.eventId };
       }
-      const permit = preflight.payload.response;
-      if (!validResultCurrency(rawResult, permit)) throw new Error("GUARDIAN_RESULT_CURRENCY_MISMATCH");
-      if (rawResult.actualCostMinor !== null && !Number.isSafeInteger(rawResult.actualCostMinor)) {
-        throw new Error("GUARDIAN_RESULT_COST_OUT_OF_RANGE");
-      }
-      const occurredAt = Date.parse(rawResult.occurredAt);
-      if (occurredAt < Date.parse(preflight.occurredAt) || occurredAt > this.#now().getTime()) {
-        throw new Error("GUARDIAN_RESULT_OUTSIDE_PERMIT_TIMELINE");
-      }
-      // A valid first event may already be durable even when the second append
-      // failed. Finish only the missing step under the same ledger lock.
-      const resultEvent = existing ?? await transaction.append("execution_result", rawResult.occurredAt, { result: rawResult });
-      const succeeded = rawResult.status === "succeeded";
+      const now = this.#now().toISOString();
+      if (rawResult.occurredAt < preflight.occurredAt || rawResult.occurredAt > now) throw new Error("GUARDIAN_RESULT_TIME_MISMATCH");
+      const issue = settlementIssue(preflight.payload, rawResult);
+      if (issue) throw new Error(issue);
+      const resultEvent = existing ?? await transaction.append("execution_result", now, { result: rawResult });
       const reconciliation: GuardianReconciliationLedgerPayload = {
         requestId: rawResult.requestId,
         status: rawResult.status,
         reservedUnitsReleased: preflight.payload.request.estimatedUnits,
-        consumedUnits: succeeded ? rawResult.actualUnits : 0,
-        reservedCostMinorReleased: preflight.payload.response.estimatedCostMinor,
-        consumedCostMinor: rawResult.actualCostMinor ?? permit.estimatedCostMinor,
+        consumedUnits: rawResult.actualUnits,
+        reservedCostMinorReleased: rawResult.actualCostMinor === null ? 0 : preflight.payload.response.estimatedCostMinor,
+        consumedCostMinor: rawResult.actualCostMinor,
       };
-      const reconciliationEvent = await transaction.append("reconciliation", rawResult.occurredAt, reconciliation);
+      const reconciliationEvent = await transaction.append("reconciliation", now, reconciliation);
       return { resultEventId: resultEvent.eventId, reconciliationEventId: reconciliationEvent.eventId };
     });
   }

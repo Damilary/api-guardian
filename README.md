@@ -1,52 +1,51 @@
 # API Guardian
 
-Local API policy and cost preflight for Node.js. Pass it a proposed request and a directory of policy files, and it checks account boundaries, approvals, source freshness, quotas, and cost limits before recording the decision in a local JSONL ledger.
-
-API Guardian runs strictly locally. It never sends the outgoing request, looks up credentials, or installs runtime hooks, and it ships without default registries, state paths, or active integrations.
+Local API policy and cost preflight for Node.js. Pass it a proposed request and a directory of policy files, and it checks account boundaries, approvals, source freshness, quotas, and cost limits before recording the decision in a local JSONL ledger. It never sends the request, resolves credentials, or installs an execution hook. No registry, state path, or integration is enabled by default.
 
 ## Why I built this
 
 When I started running scripted workflows and AI agents against metered external APIs, the main failure mode was quiet drift: a loop hitting the wrong account, burning through a monthly budget cap, or firing a write call before anyone approved it. I built API Guardian as a local-first preflight gate so every proposed request is checked against plain policy files, account boundaries, approvals, quotas, and cost limits, then logged to a JSONL ledger before anything reaches the network.
 
-## Quick start (offline)
+## Try it offline
 
-Requires Node.js 22.18+ and npm. From this directory:
+Requires Node.js 22.18.0 or later. Use a trusted runner; on Windows see the [startup contract](docs/windows-inspector.md).
+
+**From a source checkout or source archive:** install the locked development dependencies and build before running the CLI. For an offline build, preseed the npm cache and add `--offline` to `npm ci`.
 
 ```sh
 npm ci --ignore-scripts
-npm test
-node dist/cli.js preflight "$PWD/examples/offline" "$PWD/.work/demo-state" examples/offline/request.json
+npm run build
+node dist/cli.js preflight "$PWD/examples/offline" "$PWD/.work/demo-state" examples/offline/request.json --registry-sha256=20d83f18633db23bdc39910a2cde4cfdbd5a82b23446e7a6719ce8e11d5dd9b9
 ```
 
-On Windows PowerShell, pass absolute paths for both directories:
+**From an npm tarball:** the `.tgz` contains built JavaScript, declarations and fictional examples, not source tests or the compiler. Install it from a separate npm project (`npm install --ignore-scripts /path/to/api-guardian-0.1.1.tgz`); there is no build or test step. Run the installed CLI using the bundled example or explicit paths to your own reviewed fixture:
 
-```powershell
-node dist/cli.js preflight "$($PWD.Path)/examples/offline" "$($PWD.Path)/.work/demo-state" examples/offline/request.json
+```sh
+npm exec --offline -- api-guardian preflight "$PWD/node_modules/api-guardian/examples/offline" "$PWD/.work/demo-state" node_modules/api-guardian/examples/offline/request.json --registry-sha256=20d83f18633db23bdc39910a2cde4cfdbd5a82b23446e7a6719ce8e11d5dd9b9
 ```
 
-The bundled example registry uses fictional data with no verified accounts and blocks external access. While its example source window is valid, expect `decision: "ALLOW"` and `externalAccessPermitted: false`. The state directory is created on first run; use a separate absolute path for each workload and author your own policy pack for real traffic.
+In PowerShell, replace `$PWD` in each absolute directory argument with `$($PWD.Path)`. The bundled pack is fictional and permits no external access. Expect `decision: "ALLOW"` and `externalAccessPermitted: false` while its fictional source window is current. Use dedicated state only for genuinely fresh diagnostics. Do not use the demo or its fabricated source metadata for live traffic.
+
+**No ledger migration:** Version 0.1.1 uses usage-ledger envelope `3.0.0` with locale-independent hash serialization. Do not reuse 0.1.0 or prerelease ledgers; preserve their bytes. Incompatible or corrupt state returns a typed error and no decision or totals. Never clear, relabel, rotate, or switch ledgers to regain budget. Request, result, response and registry envelopes remain at `2.1.0`.
+
+**Exact pricing:** Use nonnegative safe-integer Numbers for whole rates and quantities, and decimal strings such as `"0.07"` for fractional ones. Fractional Numbers are rejected. Rates are in minor currency units per usage unit; the engine rounds up once after exact multiplication.
 
 ## Library and CLI
 
 ```js
 import { createGuardian } from 'api-guardian';
 
-const guardian = await createGuardian({ registryRoot, stateDir }); // trusted absolute paths
-const decision = await guardian.preflight(request);                // Guardian v2 contract
+const guardian = await createGuardian({ registryRoot, stateDir, registryPackSha256 });
+const decision = await guardian.preflight(request);
 ```
 
-The ESM package includes TypeScript declarations, contract validators, registry helpers, and ledger readers. After your executor runs an operation separately, call `guardian.recordExecutionResult(result)` to record and reconcile it. Build request metadata in your executor from authenticated context and the actual outgoing request.
+The ESM package includes TypeScript declarations, contract validators, registry helpers and ledger readers. `recordExecutionResult` records and reconciles a separately executed operation; API Guardian does not dispatch it.
 
-Older `2.0.0` and `2.1.0` usage ledgers remain readable for inspection, but new writes require a `3.0.0` ledger. See [ledger compatibility and recovery](docs/architecture.md#ledger-compatibility) before reusing an existing state directory.
-
-The `api-guardian` CLI exposes two commands: `preflight` and `record-result`. Both take an explicit registry directory, state directory, and JSON input file.
-
-- `preflight` exits `0` for `ALLOW` or `WARN` (including offline simulation), `2` for any other policy decision, and `1` for input, usage, or operational errors. Always check `externalAccessPermitted === true` for the exact request alongside your own authentication and authorization checks; never rely on the exit code alone. Treat missing, stale, mismatched, or indeterminate results as denials, and reconcile whether an operation ran before retrying a consumed permit.
-- `record-result` exits `0` when the result is saved or `1` on error.
+The `api-guardian` CLI exposes `preflight` and `record-result`. Both take an explicit registry directory, state directory and JSON input file. `preflight` exits `0` for `ALLOW` or `WARN` (including offline simulation), `2` for any other policy decision, and `1` for input, usage or operational errors. **Do not use exit codes or fixture decisions to authorize requests.** `record-result` exits `0` on successful recording or `1` on error.
 
 ## Documentation
 
-- [Architecture, accounting, and recovery](docs/architecture.md)
+- [Architecture, accounting and recovery](docs/architecture.md)
 - [Threat model and limitations](docs/threat-model.md)
 - [Release process](docs/release.md)
 - [Source provenance](PROVENANCE.md)

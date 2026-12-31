@@ -9,7 +9,7 @@
       "pricingMode": "no-direct-charge",
       "billingUnit": "request",
       "currency": "USD",
-      "minorUnitsPerBillingUnit": 0,
+      "minorUnitsPerBillingUnit": "0.000",
       "sourceIds": [
         "example-source"
       ],

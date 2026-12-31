@@ -5,6 +5,8 @@ import { loadGuardianRegistries } from './registry.js';
 export interface CreateGuardianOptions {
   readonly registryRoot: string;
   readonly stateDir: string;
+  /** Pin the complete captured registry file set to a reviewed SHA-256. */
+  readonly registryPackSha256?: string;
   readonly now?: () => Date;
 }
 
@@ -16,7 +18,7 @@ export async function createGuardian(options: CreateGuardianOptions): Promise<Gu
   if (!path.isAbsolute(options.registryRoot) || !path.isAbsolute(options.stateDir)) {
     throw new TypeError('registryRoot and stateDir must be absolute paths');
   }
-  const registries = await loadGuardianRegistries(options.registryRoot);
+  const registries = await loadGuardianRegistries(options.registryRoot, options.registryPackSha256);
   return new GuardianEngine({ registries, stateDir: options.stateDir, now: options.now });
 }
 

@@ -1,5 +1,4 @@
-import { readdir, readFile } from "node:fs/promises";
-import path from "node:path";
+import { createHash } from "node:crypto";
 
 import {
   GUARDIAN_SCHEMA_VERSION,
@@ -10,6 +9,9 @@ import {
   type GuardianSourceFreshnessRecord,
   type GuardianSourceFreshnessSummary,
 } from "./contracts/index.js";
+import { checkRegistryEnvelope, registryShapeIssues } from "./registry-schema.js";
+import { parseScaledDecimal, type GuardianExactDecimal } from "./exact-decimal.js";
+import { readRegistryFiles } from "./registry-files.js";
 
 export interface GuardianSource {
   readonly id: string;
@@ -54,7 +56,7 @@ export interface GuardianService {
   readonly pricingMode: "no-direct-charge" | "metered" | "source-required";
   readonly billingUnit: string;
   readonly currency: string;
-  readonly minorUnitsPerBillingUnit: number | null;
+  readonly minorUnitsPerBillingUnit: GuardianExactDecimal | null;
   readonly sourceIds: readonly string[];
   readonly quota: { readonly minute: number; readonly day: number };
   readonly operations: readonly GuardianOperation[];
@@ -196,13 +198,11 @@ export function evaluateGuardianSourceFreshness(
   return { state, sources: records };
 }
 
-async function readJson(filePath: string): Promise<unknown> {
+function parseJson(bytes: Buffer): unknown {
   try {
-    return JSON.parse(await readFile(filePath, "utf8")) as unknown;
-  } catch (error) {
-    throw new GuardianRegistryError([
-      `${path.basename(filePath)} could not be parsed: ${error instanceof Error ? error.message : String(error)}`,
-    ]);
+    return JSON.parse(bytes.toString("utf8")) as unknown;
+  } catch {
+    throw new GuardianRegistryError(["required registry document could not be read or parsed"]);
   }
 }
 
@@ -211,7 +211,11 @@ function assertUnique(values: readonly string[], label: string, issues: string[]
 }
 
 function boundaryIdentity(boundary: GuardianBoundary): string {
-  return `${boundary.providerId}/${boundary.accountRef}/${boundary.resourceScope}/${boundary.projectRef ?? "account-global"}`;
+  return identityKey(boundary.providerId, boundary.accountRef, boundary.resourceScope, boundary.projectRef);
+}
+
+function identityKey(...parts: readonly (string | null)[]): string {
+  return JSON.stringify(parts);
 }
 
 function operationIdentity(serviceId: string, operationId: string): string {
@@ -225,131 +229,19 @@ function containsEmailAddress(value: unknown): boolean {
   return Object.values(value).some(containsEmailAddress);
 }
 
-type Check = (value: unknown) => boolean;
-type Fields = Readonly<Record<string, Check>>;
-const oneOf = (...values: readonly unknown[]): Check => (value) => values.includes(value);
-const optional = (check: Check): Check => (value) => value === undefined || check(value);
-const nullable = (check: Check): Check => (value) => value === null || check(value);
-const arrayOf = (check: Check): Check => (value) => Array.isArray(value) && Array.from(value).every(check);
-const shape = (fields: Fields): Check => (value) => invalidFields(value, fields).length === 0;
-const boolean: Check = (value) => typeof value === "boolean";
-const nonnegativeInteger: Check = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-const positiveInteger: Check = (value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
-const nonnegativeNumber: Check = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
-const mutationClass = oneOf("read", "write", "billing", "iam", "production", "financial");
-const scope = oneOf("project", "account-global");
-const currency: Check = (value) => typeof value === "string" && /^[A-Z]{3}$/.test(value);
-const https: Check = (value) => {
-  if (typeof value !== "string" || !value.startsWith("https://")) return false;
-  try { const url = new URL(value); return !url.username && !url.password; } catch { return false; }
-};
-const strings = arrayOf(isString);
-
-function invalidFields(value: unknown, fields: Fields): string[] {
-  if (!isRecord(value)) return ["must be an object"];
-  return [
-    ...Object.keys(value).filter((key) => !Object.hasOwn(fields, key)).map(() => "unexpected field"),
-    ...Object.entries(fields).filter(([key, check]) => !check(Object.hasOwn(value, key) ? value[key] : undefined))
-      .map(([key]) => `invalid ${key}`),
-  ];
-}
-
-const providerFields: Fields = {
-  id: isString, displayName: isString, status: oneOf("bootstrap", "active", "disabled"),
-  accountBoundaryRequired: boolean, projectBoundaryRequired: boolean, accountGlobalBoundarySupported: boolean, sourceIds: strings,
-};
-const serviceFields: Fields = {
-  id: isString, providerId: isString, displayName: isString,
-  lifecycle: oneOf("bootstrap", "active", "deferred", "separate-enablement-required"),
-  pricingMode: oneOf("no-direct-charge", "metered", "source-required"), billingUnit: isString, currency,
-  minorUnitsPerBillingUnit: nullable(nonnegativeNumber), sourceIds: strings,
-  quota: shape({ minute: nonnegativeInteger, day: nonnegativeInteger }),
-  operations: arrayOf(shape({ id: isString, mutationClass, resourceScope: optional(scope), resourceBinding: optional(oneOf("optional", "required")) })),
-};
-const sourceFields: Fields = {
-  id: isString, authority: oneOf("official-provider"), url: https, claimScope: isString,
-  checkedAt: isCanonicalTimestamp, nextRefreshAt: isCanonicalTimestamp, confidence: oneOf("high", "medium", "low", "unknown"),
-  discoveryRevision: optional(isString), sha256: optional(isString), contentSha256: optional(isString),
-  httpStatus: optional(nonnegativeInteger), contentType: optional(isString), retrievedUrl: optional(https),
-  verificationMethod: optional(oneOf("automated-scope-match", "manual-official-source-review")), verificationNote: optional(isString),
-};
-const accountFields: Fields = {
-  providerId: isString, accountRef: isString, authorityOwnerRef: nullable(isString), credentialReference: nullable(isString),
-  authorityStatus: oneOf("owner-confirmed", "unresolved", "revoked"),
-  localAuthenticationStatus: oneOf("authenticated-active", "authenticated-inactive", "unknown"), permittedResourceScopes: arrayOf(scope),
-};
-const boundaryBase: Fields = {
-  providerId: isString, accountRef: isString, costOwner: isString,
-  accountVerification: oneOf("verified", "owner-review-required", "revoked"),
-  ownershipClass: oneOf("internal", "client-owned", "unclassified"), allowedEnvironments: strings,
-  monthlyFinancialLimitMinor: nullable(nonnegativeInteger), currency: nullable(currency),
-};
-function invalidBoundaryFields(value: unknown): string[] {
-  if (!isRecord(value)) return ["must be an object"];
-  if (value.resourceScope === "account-global") return invalidFields(value, {
-    ...boundaryBase, resourceScope: oneOf("account-global"), projectRef: oneOf(null),
-    allowedOperations: strings, allowedScopedMutationOperations: optional(strings),
-  });
-  if (value.resourceScope !== "project") return ["invalid resourceScope"];
-  return invalidFields(value, {
-    ...boundaryBase, resourceScope: oneOf("project"), projectRef: isString, projectNumberRef: isString,
-    projectStatus: oneOf("active", "migration-source", "disabled", "observed-unverified"),
-    billingStatus: oneOf("active", "unlinked", "closed", "unknown"), boundaryMode: oneOf("governed", "audit-read-only"),
-    ...(value.boundaryMode === "audit-read-only" ? { allowedOperations: strings } : {}),
-  });
-}
-const policyFields: Fields = {
-  schemaVersion: oneOf(GUARDIAN_SCHEMA_VERSION), policyVersion: isString, defaultDecision: oneOf("HARD_STOP"),
-  warningRatio: (value) => typeof value === "number" && value > 0 && value < 1,
-  maximumAttemptsPerLineage: positiveInteger, lockTimeoutMs: positiveInteger,
-  quotaWindows: shape({ minute: oneOf(60), day: oneOf(86400) }),
-  approvalRequiredMutationClasses: arrayOf(mutationClass),
-  externallyPermittedDecisions: arrayOf(oneOf("ALLOW", "WARN")),
-  activeApprovalRefs: strings, supportedEnvironments: strings, scopedOperationApprovals: optional(arrayOf(isRecord)),
-};
-const compatibilityFields: Fields = {
-  schemaVersion: oneOf(GUARDIAN_SCHEMA_VERSION), registryVersion: isString,
-  legacyServiceAliases: (value) => isRecord(value) && Object.entries(value).every(([key, alias]) => isString(key) && isString(alias)),
-  unsupportedLegacyServices: strings,
-};
-
-/** Validate all shapes before reading nested values or checking relationships. */
-export function validateRegistryBundle(bundle: unknown): readonly string[] {
-  if (!isRecord(bundle)) return ["registry bundle must be an object"];
-  const issues = invalidFields(bundle, {
-    providers: Array.isArray, services: Array.isArray, sources: Array.isArray, accounts: Array.isArray,
-    boundaries: Array.isArray, policy: isRecord, compatibility: isRecord, root: isString,
-  });
-  if (issues.length) return issues;
-  function inspect(label: string, errors: string[]): void {
-    issues.push(...errors.map((error) => `${label}: ${error}`));
-  }
-  const registries = { providers: providerFields, services: serviceFields, sources: sourceFields, accounts: accountFields };
-  for (const [name, fields] of Object.entries(registries)) {
-    for (const [index, entry] of (bundle[name] as unknown[]).entries()) inspect(`${name}[${index}]`, invalidFields(entry, fields));
-  }
-  for (const [index, entry] of (bundle.boundaries as unknown[]).entries()) inspect(`boundaries[${index}]`, invalidBoundaryFields(entry));
-  inspect("policy", invalidFields(bundle.policy, policyFields));
-  inspect("compatibility", invalidFields(bundle.compatibility, compatibilityFields));
-  if (issues.length) return issues;
-  return validateRegistryRelationships(bundle as unknown as GuardianRegistryBundle);
-}
-
-export function assertValidRegistryBundle(bundle: unknown): asserts bundle is GuardianRegistryBundle {
-  const issues = validateRegistryBundle(bundle);
-  if (issues.length) throw new GuardianRegistryError(issues);
-}
-
-function validateRegistryRelationships(bundle: GuardianRegistryBundle): readonly string[] {
+export function validateRegistryBundle(value: unknown): readonly string[] {
+  const shapeIssues = registryShapeIssues(value);
+  if (shapeIssues.length > 0) return shapeIssues;
+  const bundle = value as GuardianRegistryBundle;
   const issues: string[] = [];
   if (bundle.providers.length === 0) issues.push("provider registry is empty");
   if (bundle.services.length === 0) issues.push("service registry is empty");
   if (bundle.sources.length === 0) issues.push("source registry is empty");
 
   assertUnique(bundle.providers.map((item) => item.id), "providers", issues);
-  assertUnique(bundle.services.map((item) => `${item.providerId}/${item.id}`), "services", issues);
+  assertUnique(bundle.services.map((item) => identityKey(item.providerId, item.id)), "services", issues);
   assertUnique(bundle.sources.map((item) => item.id), "sources", issues);
-  assertUnique(bundle.accounts.map((item) => `${item.providerId}/${item.accountRef}`), "account identities", issues);
+  assertUnique(bundle.accounts.map((item) => identityKey(item.providerId, item.accountRef)), "account identities", issues);
   assertUnique(bundle.boundaries.map(boundaryIdentity), "boundaries", issues);
 
   const providerIds = new Set(bundle.providers.map((item) => item.id));
@@ -360,7 +252,7 @@ function validateRegistryRelationships(bundle: GuardianRegistryBundle): readonly
       issues.push(`provider ${provider.id} references an unknown source`);
     }
   }
-  const accountIdentityKeys = new Set(bundle.accounts.map((item) => `${item.providerId}/${item.accountRef}`));
+  const accountIdentityKeys = new Set(bundle.accounts.map((item) => identityKey(item.providerId, item.accountRef)));
   for (const account of bundle.accounts) {
     if (!providerIds.has(account.providerId) || !isString(account.accountRef)) {
       issues.push(`account identity ${account.accountRef} references an unknown provider or invalid alias`);
@@ -413,11 +305,15 @@ function validateRegistryRelationships(bundle: GuardianRegistryBundle): readonly
     if (!Number.isInteger(service.quota.minute) || service.quota.minute < 0 || !Number.isInteger(service.quota.day) || service.quota.day < 0) {
       issues.push(`service ${service.id} has invalid local quota values`);
     }
-    if (service.pricingMode === "no-direct-charge" && service.minorUnitsPerBillingUnit !== 0) {
+    const rate = parseScaledDecimal(service.minorUnitsPerBillingUnit);
+    if (service.pricingMode === "no-direct-charge" && rate !== 0n) {
       issues.push(`service ${service.id} must use a zero price for no-direct-charge mode`);
     }
-    if (service.pricingMode === "metered" && (service.minorUnitsPerBillingUnit === null || service.minorUnitsPerBillingUnit < 0)) {
+    if (service.pricingMode === "metered" && rate === null) {
       issues.push(`service ${service.id} is missing a metered price`);
+    }
+    if (service.pricingMode === "source-required" && service.minorUnitsPerBillingUnit !== null) {
+      issues.push(`service ${service.id} must not assert a price in source-required mode`);
     }
     assertUnique(service.operations.map((operation) => operation.id), `service ${service.id} operations`, issues);
     for (const operation of service.operations) {
@@ -436,14 +332,17 @@ function validateRegistryRelationships(bundle: GuardianRegistryBundle): readonly
       issues.push(`boundary ${identity} contains invalid identifiers`);
     }
     if (containsEmailAddress(boundary)) issues.push(`boundary ${identity} contains a prohibited raw email address`);
-    if ((boundary.monthlyFinancialLimitMinor === null) !== (boundary.currency === null)) {
-      issues.push(`boundary ${identity} must set currency and monthly financial limit together`);
-    }
     if (boundary.monthlyFinancialLimitMinor !== null && (!Number.isInteger(boundary.monthlyFinancialLimitMinor) || boundary.monthlyFinancialLimitMinor < 0)) {
       issues.push(`boundary ${identity} has an invalid financial limit`);
     }
-    if (boundary.accountVerification === "verified" && !accountIdentityKeys.has(`${boundary.providerId}/${boundary.accountRef}`)) {
+    if (boundary.accountVerification === "verified" && !accountIdentityKeys.has(identityKey(boundary.providerId, boundary.accountRef))) {
       issues.push(`verified boundary ${identity} has no governed account identity`);
+    }
+    if ((boundary.monthlyFinancialLimitMinor === null) !== (boundary.currency === null)) {
+      issues.push(`boundary ${identity} requires a limit and a currency together`);
+    }
+    if (boundary.allowedEnvironments.some((environment) => !bundle.policy.supportedEnvironments.includes(environment))) {
+      issues.push(`boundary ${identity} references an unsupported environment`);
     }
     if (boundary.resourceScope === "project") {
       const account = bundle.accounts.find((item) => item.providerId === boundary.providerId && item.accountRef === boundary.accountRef);
@@ -520,7 +419,7 @@ function validateRegistryRelationships(bundle: GuardianRegistryBundle): readonly
             const service = bundle.services.find((item) => item.providerId === boundary.providerId && item.id === serviceId);
             const operation = service?.operations.find((item) => item.id === operationId);
             if (rest.length || !operation || operation.resourceScope !== "account-global" || operation.mutationClass !== "write"
-                || service?.pricingMode !== "no-direct-charge" || service.minorUnitsPerBillingUnit !== 0 || service.billingUnit !== "request") {
+                || service?.pricingMode !== "no-direct-charge" || parseScaledDecimal(service.minorUnitsPerBillingUnit) !== 0n || service.billingUnit !== "request") {
               issues.push(`SCOPED_APPROVAL boundary ${identity} must name an exact zero-direct-charge configuration write`);
             }
           }
@@ -528,7 +427,15 @@ function validateRegistryRelationships(bundle: GuardianRegistryBundle): readonly
       }
     }
   }
-
+  if (bundle.policy.schemaVersion !== GUARDIAN_SCHEMA_VERSION || bundle.policy.defaultDecision !== "HARD_STOP") {
+    issues.push("policy must be Guardian v2 and fail closed by default");
+  }
+  if (!Array.isArray(bundle.policy.externallyPermittedDecisions)
+      || bundle.policy.externallyPermittedDecisions.some((decision) => decision !== "ALLOW" && decision !== "WARN")) {
+    issues.push("externally permitted decisions must be an array containing only ALLOW or WARN");
+  }
+  if (bundle.policy.warningRatio <= 0 || bundle.policy.warningRatio >= 1) issues.push("policy warning ratio must be between zero and one");
+  if (bundle.policy.maximumAttemptsPerLineage < 1) issues.push("policy must allow at least one lineage attempt");
   if (bundle.policy.scopedOperationApprovals !== undefined) {
     if (!Array.isArray(bundle.policy.scopedOperationApprovals)) issues.push("SCOPED_APPROVAL registry must be an array");
     else {
@@ -561,43 +468,57 @@ function validateRegistryRelationships(bundle: GuardianRegistryBundle): readonly
       assertUnique(refs, "SCOPED_APPROVAL references", issues);
     }
   }
-
+  if (bundle.compatibility.schemaVersion !== GUARDIAN_SCHEMA_VERSION) issues.push("compatibility registry schema is unsupported");
+  if (bundle.compatibility.unsupportedLegacyServices.some((id) => Object.hasOwn(bundle.compatibility.legacyServiceAliases, id))) {
+    issues.push("compatibility registry both maps and rejects a legacy service");
+  }
   return issues;
 }
 
-function asArrayRegistry(value: unknown, field: string, file: string): readonly unknown[] {
-  if (!isRecord(value) || value.schemaVersion !== GUARDIAN_SCHEMA_VERSION || !Array.isArray(value[field])) {
+function asArrayRegistry<T>(value: unknown, field: string, file: string): readonly T[] {
+  if (!checkRegistryEnvelope(value, field)) {
     throw new GuardianRegistryError([`${file} does not match the Guardian v2 registry envelope`]);
   }
-  return value[field];
+  return value[field] as readonly T[];
 }
 
-export async function loadGuardianRegistries(root: string): Promise<GuardianRegistryBundle> {
-  const serviceRegistryFiles = (await readdir(root))
-    .filter((file) => /^services\..+\.v1\.json$/.test(file))
-    .sort();
-  if (serviceRegistryFiles.length === 0) {
+export async function loadGuardianRegistries(root: string, expectedPackSha256?: string): Promise<GuardianRegistryBundle> {
+  if (expectedPackSha256 !== undefined && (typeof expectedPackSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(expectedPackSha256))) {
+    throw new GuardianRegistryError(["registry pack pin must be a lowercase SHA-256 digest"]);
+  }
+  let capture: Awaited<ReturnType<typeof readRegistryFiles>>;
+  try {
+    capture = await readRegistryFiles(root);
+  } catch {
+    throw new GuardianRegistryError(["registry paths must identify readable local files and directories without traversal or links"]);
+  }
+  if (capture.services.length === 0) {
     throw new GuardianRegistryError(["no Guardian service registry files were found"]);
   }
-  const [providerDoc, serviceDocs, sourceDoc, accountDoc, boundaryDoc, policyDoc, compatibilityDoc] = await Promise.all([
-    readJson(path.join(root, "providers.v1.json")),
-    Promise.all(serviceRegistryFiles.map(async (file) => ({ file, document: await readJson(path.join(root, file)) }))),
-    readJson(path.join(root, "source-registry.v1.json")),
-    readJson(path.join(root, "account-identities.v1.json")),
-    readJson(path.join(root, "boundaries.v1.json")),
-    readJson(path.join(root, "policies.v1.json")),
-    readJson(path.join(root, "compatibility.v1.json")),
-  ]);
-  const bundle = {
-    providers: asArrayRegistry(providerDoc, "providers", "providers.v1.json"),
-    services: serviceDocs.flatMap(({ file, document }) => asArrayRegistry(document, "services", file)),
-    sources: asArrayRegistry(sourceDoc, "sources", "source-registry.v1.json"),
-    accounts: asArrayRegistry(accountDoc, "accounts", "account-identities.v1.json"),
-    boundaries: asArrayRegistry(boundaryDoc, "boundaries", "boundaries.v1.json"),
-    policy: policyDoc,
-    compatibility: compatibilityDoc,
+  if (expectedPackSha256 !== undefined) {
+    const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+    const members = [...capture.files].map(([name, bytes]) => [name, sha256(bytes)]);
+    if (sha256(JSON.stringify(members)) !== expectedPackSha256) {
+      throw new GuardianRegistryError(["registry pack SHA-256 did not match"]);
+    }
+  }
+  const document = (name: string) => parseJson(capture.files.get(name)!);
+  const policyDoc = document("policies.v1.json");
+  const compatibilityDoc = document("compatibility.v1.json");
+  if (!isRecord(policyDoc) || !isRecord(compatibilityDoc)) {
+    throw new GuardianRegistryError(["policy or compatibility registry is not an object"]);
+  }
+  const bundle: GuardianRegistryBundle = {
+    providers: asArrayRegistry<GuardianProvider>(document("providers.v1.json"), "providers", "providers.v1.json"),
+    services: capture.services.flatMap((file) => asArrayRegistry<GuardianService>(document(file), "services", file)),
+    sources: asArrayRegistry<GuardianSource>(document("source-registry.v1.json"), "sources", "source-registry.v1.json"),
+    accounts: asArrayRegistry<GuardianAccountIdentity>(document("account-identities.v1.json"), "accounts", "account-identities.v1.json"),
+    boundaries: asArrayRegistry<GuardianBoundary>(document("boundaries.v1.json"), "boundaries", "boundaries.v1.json"),
+    policy: policyDoc as unknown as GuardianPolicy,
+    compatibility: compatibilityDoc as unknown as GuardianCompatibilityRegistry,
     root,
   };
-  assertValidRegistryBundle(bundle);
+  const issues = validateRegistryBundle(bundle);
+  if (issues.length > 0) throw new GuardianRegistryError(issues);
   return bundle;
 }

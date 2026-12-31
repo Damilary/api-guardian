@@ -1,6 +1,8 @@
+import { isExactDecimal, type GuardianExactDecimal } from "../exact-decimal.js";
+export type { GuardianExactDecimal } from "../exact-decimal.js";
+
 export const GUARDIAN_SCHEMA_VERSION = "2.1.0" as const;
 export const GUARDIAN_LEDGER_SCHEMA_VERSION = "3.0.0" as const;
-export type GuardianLedgerSchemaVersion = "2.0.0" | "2.1.0" | typeof GUARDIAN_LEDGER_SCHEMA_VERSION;
 
 export type GuardianDecision =
   | "ALLOW"
@@ -76,7 +78,7 @@ export interface GuardianPreflightRequest {
   readonly environment: string;
   readonly costLane: string;
   readonly customerOrInternalOwner: string;
-  readonly estimatedUnits: number;
+  readonly estimatedUnits: GuardianExactDecimal;
   readonly unitType: string;
   readonly mutationClass: GuardianMutationClass;
   readonly approvalRef: string | null;
@@ -154,7 +156,7 @@ export interface GuardianExecutionResult {
   readonly requestId: string;
   readonly occurredAt: string;
   readonly status: GuardianExecutionStatus;
-  readonly actualUnits: number;
+  readonly actualUnits: GuardianExactDecimal;
   readonly actualCostMinor: number | null;
   readonly currency: string | null;
   readonly providerUsageRef: string | null;
@@ -168,7 +170,7 @@ export type GuardianLedgerEventType =
   | "correction";
 
 export interface GuardianLedgerEvent<TPayload = unknown> {
-  readonly schemaVersion: GuardianLedgerSchemaVersion;
+  readonly schemaVersion: typeof GUARDIAN_LEDGER_SCHEMA_VERSION;
   readonly eventId: string;
   readonly eventType: GuardianLedgerEventType;
   readonly occurredAt: string;
@@ -369,7 +371,7 @@ export function validateGuardianPreflightRequest(
       issues.push({ path: field, message: "must be a bounded non-empty identifier" });
     }
   }
-  if (!["project", "account-global"].includes(String(value.resourceScope))) {
+  if (value.resourceScope !== "project" && value.resourceScope !== "account-global") {
     issues.push({ path: "resourceScope", message: "must be project or account-global" });
   }
   if (value.resourceScope === "project" && !isIdentifier(value.projectRef)) {
@@ -378,10 +380,10 @@ export function validateGuardianPreflightRequest(
   if (value.resourceScope === "account-global" && value.projectRef !== null) {
     issues.push({ path: "projectRef", message: "must be null for account-global requests" });
   }
-  if (typeof value.estimatedUnits !== "number" || !Number.isFinite(value.estimatedUnits) || value.estimatedUnits < 0) {
-    issues.push({ path: "estimatedUnits", message: "must be a finite non-negative number" });
+  if (!isExactDecimal(value.estimatedUnits)) {
+    issues.push({ path: "estimatedUnits", message: "must be a nonnegative safe integer or an unsigned exact decimal string with 1–12 fractional digits" });
   }
-  if (!["read", "write", "billing", "iam", "production", "financial"].includes(String(value.mutationClass))) {
+  if (typeof value.mutationClass !== "string" || !["read", "write", "billing", "iam", "production", "financial"].includes(value.mutationClass)) {
     issues.push({ path: "mutationClass", message: "is not a supported mutation class" });
   }
   if (value.approvalRef !== null && (typeof value.approvalRef !== "string" || !APPROVAL_ID.test(value.approvalRef))) {
@@ -432,15 +434,15 @@ export function validateGuardianExecutionResult(
   if (!isCanonicalTimestamp(value.occurredAt)) {
     issues.push({ path: "occurredAt", message: "must be a canonical UTC timestamp" });
   }
-  if (!["succeeded", "failed", "cancelled"].includes(String(value.status))) {
+  if (value.status !== "succeeded" && value.status !== "failed" && value.status !== "cancelled") {
     issues.push({ path: "status", message: "must be succeeded, failed, or cancelled" });
   }
-  if (typeof value.actualUnits !== "number" || !Number.isFinite(value.actualUnits) || value.actualUnits < 0) {
-    issues.push({ path: "actualUnits", message: "must be a finite non-negative number" });
+  if (!isExactDecimal(value.actualUnits)) {
+    issues.push({ path: "actualUnits", message: "must be a nonnegative safe integer or an unsigned exact decimal string with 1–12 fractional digits" });
   }
   for (const field of ["actualCostMinor"] as const) {
-    if (value[field] !== null && (typeof value[field] !== "number" || !Number.isInteger(value[field]) || value[field] < 0)) {
-      issues.push({ path: field, message: "must be null or a non-negative integer" });
+    if (value[field] !== null && (typeof value[field] !== "number" || !Number.isSafeInteger(value[field]) || value[field] < 0)) {
+      issues.push({ path: field, message: "must be null or a non-negative safe integer" });
     }
   }
   for (const field of ["currency", "providerUsageRef", "errorCode"] as const) {

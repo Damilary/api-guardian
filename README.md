@@ -4,6 +4,10 @@ Local API policy and cost preflight for Node.js. Pass it a proposed request and 
 
 API Guardian runs strictly locally. It never sends the outgoing request, looks up credentials, or installs runtime hooks, and it ships without default registries, state paths, or active integrations.
 
+## Why I built this
+
+When I started running scripted workflows and AI agents against metered external APIs, the main failure mode was quiet drift: a loop hitting the wrong account, burning through a monthly budget cap, or firing a write call before anyone approved it. I built API Guardian as a local-first preflight gate so every proposed request is checked against plain policy files, account boundaries, approvals, quotas, and cost limits, then logged to a JSONL ledger before anything reaches the network.
+
 ## Quick start (offline)
 
 Requires Node.js 22.18+ and npm. From this directory:
@@ -45,4 +49,8 @@ The `api-guardian` CLI exposes two commands: `preflight` and `record-result`. Bo
 - [Architecture, accounting, and recovery](docs/architecture.md)
 - [Threat model and limitations](docs/threat-model.md)
 - [Release process](docs/release.md)
-- [License](LICENSE) (Apache-2.0), [Notice](NOTICE), and [Source provenance](PROVENANCE.md)
+- [Source provenance](PROVENANCE.md)
+
+## Author and license
+
+Built by Abdulrahman Damilare Jimoh ([Veloce Creative](https://github.com/veloce-creative)). Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).

@@ -18,10 +18,10 @@ npm run build
 node dist/cli.js preflight "$PWD/examples/offline" "$PWD/.work/demo-state" examples/offline/request.json --registry-sha256=20d83f18633db23bdc39910a2cde4cfdbd5a82b23446e7a6719ce8e11d5dd9b9
 ```
 
-**From an npm tarball:** the `.tgz` contains built JavaScript, declarations and fictional examples, not source tests or the compiler. Install it from a separate npm project (`npm install --ignore-scripts /path/to/api-guardian-0.1.1.tgz`); there is no build or test step. Run the installed CLI using the bundled example or explicit paths to your own reviewed fixture:
+**From an npm tarball:** the `.tgz` contains built JavaScript, declarations and fictional examples, not source tests or the compiler. Install it from a separate npm project (`npm install --ignore-scripts /path/to/veloce-creative-api-guardian-0.1.1.tgz`); there is no build or test step. Run the installed CLI using the bundled example or explicit paths to your own reviewed fixture:
 
 ```sh
-npm exec --offline -- api-guardian preflight "$PWD/node_modules/api-guardian/examples/offline" "$PWD/.work/demo-state" node_modules/api-guardian/examples/offline/request.json --registry-sha256=20d83f18633db23bdc39910a2cde4cfdbd5a82b23446e7a6719ce8e11d5dd9b9
+npm exec --offline -- api-guardian preflight "$PWD/node_modules/@veloce-creative/api-guardian/examples/offline" "$PWD/.work/demo-state" node_modules/@veloce-creative/api-guardian/examples/offline/request.json --registry-sha256=20d83f18633db23bdc39910a2cde4cfdbd5a82b23446e7a6719ce8e11d5dd9b9
 ```
 
 In PowerShell, replace `$PWD` in each absolute directory argument with `$($PWD.Path)`. The bundled pack is fictional and permits no external access. Expect `decision: "ALLOW"` and `externalAccessPermitted: false` while its fictional source window is current. Use dedicated state only for genuinely fresh diagnostics. Do not use the demo or its fabricated source metadata for live traffic.
@@ -33,7 +33,7 @@ In PowerShell, replace `$PWD` in each absolute directory argument with `$($PWD.P
 ## Library and CLI
 
 ```js
-import { createGuardian } from 'api-guardian';
+import { createGuardian } from '@veloce-creative/api-guardian';
 
 const guardian = await createGuardian({ registryRoot, stateDir, registryPackSha256 });
 const decision = await guardian.preflight(request);

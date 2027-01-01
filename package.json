@@ -1,18 +1,44 @@
 {
-  "name": "api-guardian",
+  "name": "@veloce-creative/api-guardian",
   "version": "0.1.1",
   "description": "Opt-in local API policy and cost preflight",
   "license": "Apache-2.0",
   "type": "module",
-  "engines": { "node": ">=22.18" },
-  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
-  "bin": { "api-guardian": "./dist/cli.js" },
-  "files": ["dist/", "examples/", "docs/", "PROVENANCE.md", "NOTICE"],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "api-guardian": "./dist/cli.js"
+  },
+  "files": [
+    "dist/",
+    "examples/",
+    "docs/",
+    "PROVENANCE.md",
+    "NOTICE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test",
     "prepack": "npm run build"
   },
-  "devDependencies": { "@types/node": "22.20.1", "typescript": "5.9.3" }
+  "devDependencies": {
+    "@types/node": "22.20.1",
+    "typescript": "5.9.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Damilary/api-guardian.git"
+  }
 }

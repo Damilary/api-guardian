@@ -6,6 +6,14 @@ Local API policy and cost preflight for Node.js. Pass it a proposed request and 
 
 When I started running scripted workflows and AI agents against metered external APIs, the main failure mode was quiet drift: a loop hitting the wrong account, burning through a monthly budget cap, or firing a write call before anyone approved it. I built API Guardian as a local-first preflight gate so every proposed request is checked against plain policy files, account boundaries, approvals, quotas, and cost limits, then logged to a JSONL ledger before anything reaches the network.
 
+## Install from npm
+
+```sh
+npm install @veloce-creative/api-guardian
+# or run the CLI directly
+npx @veloce-creative/api-guardian --help
+```
+
 ## Try it offline
 
 Requires Node.js 22.18.0 or later. Use a trusted runner; on Windows see the [startup contract](docs/windows-inspector.md).
